@@ -83,7 +83,7 @@ const (
 // newTestIPAM creates a KubernetesIPAM backed by a fake whereabouts client.
 func newTestIPAM(wbClient *fakewbclient.Clientset) *KubernetesIPAM {
 	return &KubernetesIPAM{
-		Client:      *NewKubernetesClient(wbClient, nil),
+		Client:      *NewKubernetesClient(wbClient, nil, nil),
 		Config:      whereaboutstypes.IPAMConfig{},
 		Namespace:   testNamespace,
 		ContainerID: testContainerID,
