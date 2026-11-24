@@ -34,15 +34,19 @@ spec:
                   fieldPath: metadata.namespace
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           name: whereabouts
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           volumeMounts:
-            - mountPath: /host/opt/cni/bin
-              name: cnibin
-            - mountPath: /host/etc/cni/net.d
-              name: cni-net-dir
+            - mountPath: /host/etc/cni/net.d/whereabouts.d
+              name: whereabouts-config-dir
+              readOnly: true
             - mountPath: /cron-schedule
               name: cron-scheduler-configmap
             - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
@@ -58,13 +62,9 @@ spec:
       terminationGracePeriodSeconds: 30
       volumes:
         - hostPath:
-            path: /opt/cni/bin
-            type: ""
-          name: cnibin
-        - hostPath:
-            path: /etc/cni/net.d
-            type: ""
-          name: cni-net-dir
+            path: {{ printf "%s/whereabouts.d" (trimSuffix "/" .Values.cniConf.confDir) | quote }}
+            type: DirectoryOrCreate
+          name: whereabouts-config-dir
         - configMap:
             defaultMode: 484
             items:
