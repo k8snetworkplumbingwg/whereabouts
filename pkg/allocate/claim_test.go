@@ -42,6 +42,69 @@ var _ = Describe("AssignIPForClaim", func() {
 		Expect(updated[0].IPAMClaimRef).To(Equal("ns/vm-net1"))
 	})
 
+	It("reserves a preferred IP that is not already allocated", func() {
+		assigned, updated, err := AssignIPForClaim(
+			ipRange, nil, "c1", "ns/pod", "net1", "ns/claim-a",
+			[]net.IP{net.ParseIP("192.168.1.5")},
+		)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(assigned.IP.String()).To(Equal("192.168.1.5"))
+		Expect(updated).To(HaveLen(1))
+		Expect(updated[0].IPAMClaimRef).To(Equal("ns/claim-a"))
+		Expect(updated[0].PodRef).To(Equal("ns/pod"))
+	})
+
+	It("does not take over a preferred IP owned by another pod", func() {
+		existing := []types.IPReservation{{
+			IP:          net.ParseIP("192.168.1.5"),
+			ContainerID: "other-container",
+			PodRef:      "ns/other-pod",
+			IfName:      "net1",
+		}}
+		_, updated, err := AssignIPForClaim(
+			ipRange, existing, "c1", "ns/pod", "net1", "ns/claim-a",
+			[]net.IP{net.ParseIP("192.168.1.5")},
+		)
+		Expect(err).To(HaveOccurred())
+		Expect(updated).To(Equal(existing))
+	})
+
+	It("does not take over a preferred IP owned by another claim", func() {
+		existing := []types.IPReservation{{
+			IP:           net.ParseIP("192.168.1.5"),
+			ContainerID:  "other-container",
+			PodRef:       "ns/other-pod",
+			IfName:       "net2",
+			IPAMClaimRef: "ns/other-claim",
+		}}
+		_, updated, err := AssignIPForClaim(
+			ipRange, existing, "c1", "ns/pod", "net1", "ns/claim-a",
+			[]net.IP{net.ParseIP("192.168.1.5")},
+		)
+		Expect(err).To(HaveOccurred())
+		Expect(updated[0].IPAMClaimRef).To(Equal("ns/other-claim"))
+		Expect(updated[0].PodRef).To(Equal("ns/other-pod"))
+	})
+
+	It("rejects a preferred IP outside the configured range", func() {
+		_, updated, err := AssignIPForClaim(
+			ipRange, nil, "c1", "ns/pod", "net1", "ns/claim-a",
+			[]net.IP{net.ParseIP("192.168.1.50")},
+		)
+		Expect(err).To(HaveOccurred())
+		Expect(updated).To(BeEmpty())
+	})
+
+	It("rejects a preferred IP in an exclude range", func() {
+		ipRange.OmitRanges = []string{"192.168.1.5/32"}
+		_, updated, err := AssignIPForClaim(
+			ipRange, nil, "c1", "ns/pod", "net1", "ns/claim-a",
+			[]net.IP{net.ParseIP("192.168.1.5")},
+		)
+		Expect(err).To(HaveOccurred())
+		Expect(updated).To(BeEmpty())
+	})
+
 	It("allocates a fresh IP and tags it with the claim ref", func() {
 		assigned, updated, err := AssignIPForClaim(
 			ipRange, nil, "c1", "ns/pod", "net1", "ns/claim-a", nil,

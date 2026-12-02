@@ -64,19 +64,35 @@ func AssignIPForClaim(ipamConf types.RangeConfiguration, reservelist []types.IPR
 			}
 		}
 
+		sawPreferred := false
 		for _, pref := range preferredIPs {
-			if pref == nil || !ipnet.Contains(pref) {
+			if pref == nil {
 				continue
 			}
+			sawPreferred = true
+			if !preferredIPUsable(ipamConf, *ipnet, pref) {
+				logging.Debugf("Skipping preferred claim IP %s outside range or excluded for claim %q", pref, claimRef)
+				continue
+			}
+			blocked := false
 			for i, r := range reservelist {
-				if r.IP.Equal(pref) {
-					logging.Debugf("Taking over preferred claim IP %s for claim %q", pref, claimRef)
-					reservelist[i].ContainerID = containerID
-					reservelist[i].PodRef = podRef
-					reservelist[i].IfName = ifName
-					reservelist[i].IPAMClaimRef = claimRef
-					return net.IPNet{IP: r.IP, Mask: ipnet.Mask}, reservelist, nil
+				if !r.IP.Equal(pref) {
+					continue
 				}
+				if !canTakeOverReservation(r, podRef, claimRef) {
+					logging.Debugf("Preferred claim IP %s is held by pod %q claim %q; not taking it over for claim %q", pref, r.PodRef, r.IPAMClaimRef, claimRef)
+					blocked = true
+					break
+				}
+				logging.Debugf("Taking over preferred claim IP %s for claim %q", pref, claimRef)
+				reservelist[i].ContainerID = containerID
+				reservelist[i].PodRef = podRef
+				reservelist[i].IfName = ifName
+				reservelist[i].IPAMClaimRef = claimRef
+				return net.IPNet{IP: r.IP, Mask: ipnet.Mask}, reservelist, nil
+			}
+			if blocked {
+				continue
 			}
 			logging.Debugf("Reserving preferred claim IP %s for claim %q", pref, claimRef)
 			reservelist = append(reservelist, types.IPReservation{
@@ -87,6 +103,9 @@ func AssignIPForClaim(ipamConf types.RangeConfiguration, reservelist []types.IPR
 				IPAMClaimRef: claimRef,
 			})
 			return net.IPNet{IP: pref, Mask: ipnet.Mask}, reservelist, nil
+		}
+		if sawPreferred {
+			return net.IPNet{}, reservelist, fmt.Errorf("no usable preferred IP for claim %s", claimRef)
 		}
 	}
 
@@ -117,6 +136,44 @@ func DeallocateIP(reservelist []types.IPReservation, containerID, ifName string)
 	logging.Debugf("Deallocating given previously used IP: %v", ip.String())
 
 	return removeIdxFromSlice(reservelist, index), ip
+}
+
+// preferredIPUsable reports whether pref lies in the configured range and is not excluded.
+func preferredIPUsable(ipamConf types.RangeConfiguration, ipnet net.IPNet, pref net.IP) bool {
+	if pref == nil || !ipnet.Contains(pref) {
+		return false
+	}
+	if ipamConf.RangeStart != nil && iphelpers.CompareIPs(pref, ipamConf.RangeStart) < 0 {
+		return false
+	}
+	if ipamConf.RangeEnd != nil && iphelpers.CompareIPs(pref, ipamConf.RangeEnd) > 0 {
+		return false
+	}
+	for _, omit := range ipamConf.OmitRanges {
+		subnet, err := parseExcludedRange(omit)
+		if err != nil {
+			continue
+		}
+		if subnet.Contains(pref) {
+			return false
+		}
+	}
+	return true
+}
+
+// canTakeOverReservation allows a claim to adopt an address only when this pod
+// or this claim already owns it. Addresses held by another workload stay reserved.
+func canTakeOverReservation(r types.IPReservation, podRef, claimRef string) bool {
+	if r.IsAllocated {
+		return false
+	}
+	if r.IPAMClaimRef != "" && r.IPAMClaimRef != claimRef {
+		return false
+	}
+	if r.PodRef != "" && r.PodRef != podRef && r.IPAMClaimRef != claimRef {
+		return false
+	}
+	return true
 }
 
 func getMatchingIPReservationIndex(reservelist []types.IPReservation, id, ifName string) int {

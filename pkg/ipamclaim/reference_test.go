@@ -6,9 +6,9 @@ import (
 	. "github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 
+	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 
 	"github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 )
@@ -40,12 +40,20 @@ var _ = Describe("IPAMClaim reference helpers", func() {
 			Expect(ReferenceFromNetworkSelectionElements(elements, "mynet", "net1")).To(Equal("claim-a"))
 		})
 
-		It("falls back to the sole claim-bearing element", func() {
+		It("falls back to the sole claim when that element does not name another network or interface", func() {
 			elements := []*nadv1.NetworkSelectionElement{
-				{Name: "mynet", IPAMClaimReference: "only-claim"},
+				{IPAMClaimReference: "only-claim"},
 				{Name: "other"},
 			}
-			Expect(ReferenceFromNetworkSelectionElements(elements, "unused", "unused")).To(Equal("only-claim"))
+			Expect(ReferenceFromNetworkSelectionElements(elements, "wa-net", "net1")).To(Equal("only-claim"))
+		})
+
+		It("does not fall back to a claim that targets another network or interface", func() {
+			elements := []*nadv1.NetworkSelectionElement{
+				{Name: "vm-net", InterfaceRequest: "net1", IPAMClaimReference: "vm-claim"},
+				{Name: "wa-net", InterfaceRequest: "net2"},
+			}
+			Expect(ReferenceFromNetworkSelectionElements(elements, "wa-net", "net2")).To(BeEmpty())
 		})
 
 		It("returns empty when multiple claims exist and filters do not match", func() {

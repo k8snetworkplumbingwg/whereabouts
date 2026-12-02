@@ -54,6 +54,11 @@ func LoadIPAMConfig(bytes []byte, envArgs string, extraConfigPaths ...string) (*
 	n.IPAM.PodName = string(args.K8S_POD_NAME)
 	n.IPAM.PodNamespace = string(args.K8S_POD_NAMESPACE)
 
+	// Resolve the claim reference from inline IPAM, the top-level CNI config,
+	// and args.cni before the flat-file merge. mergo only fills empty fields,
+	// so a node-wide flat file cannot outrank those sources.
+	populateIPAMClaimReference(&n)
+
 	flatipam, foundflatfile, err := GetFlatIPAM(false, n.IPAM, extraConfigPaths...)
 	if err != nil {
 		return nil, "", err
@@ -163,17 +168,23 @@ func LoadIPAMConfig(bytes []byte, envArgs string, extraConfigPaths ...string) (*
 	// Copy net name into IPAM so not to drag Net struct around
 	n.IPAM.Name = n.Name
 
-	populateIPAMClaimReference(&n)
+	// Flat-file merge may have supplied the claim reference. Default the
+	// namespace only when no source set one.
+	if n.IPAM.IPAMClaimReference != "" && n.IPAM.IPAMClaimNamespace == "" {
+		n.IPAM.IPAMClaimNamespace = n.IPAM.PodNamespace
+	}
 
 	return n.IPAM, n.CNIVersion, nil
 }
 
 // populateIPAMClaimReference fills IPAMClaimReference / Namespace from CNI stdin
-// sources when present. Behavior is inert for allocation until later PRs honor
-// HasIPAMClaim(). Priority (first non-empty wins):
+// sources when present. Call it before the flat-file merge. Priority (first
+// non-empty wins):
 //  1. IPAM section field ipam-claim-reference
 //  2. Top-level net field ipam-claim-reference
 //  3. args.cni["ipam-claim-reference"] (Multus cni-args injection)
+//  4. flat-file configuration (applied later by mergo, only into empty fields)
+//
 // Namespace defaults to the pod namespace when a claim reference is set.
 //
 // Note: Multus does not currently inject NSE.IPAMClaimReference into delegate

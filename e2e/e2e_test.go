@@ -938,6 +938,7 @@ var _ = Describe("Whereabouts functionality", func() {
 					claimPodName,
 					metav1.DeleteOptions{},
 				)
+				Expect(wbtestclient.WaitForPodToDisappear(context.TODO(), clientInfo.Client, testNamespace, claimPodName, 30*time.Second)).To(Succeed())
 				pod, err = clientInfo.ProvisionPod(
 					claimPodName,
 					testNamespace,

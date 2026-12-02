@@ -3,7 +3,11 @@ package controlloop
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -56,13 +60,22 @@ func NewClaimController(
 	}
 }
 
+// orphanScanPeriod is how often the controller looks for claim-backed
+// reservations whose IPAMClaim no longer exists. Delete events cover the
+// common case; the scan recovers deletions missed while the controller was down
+// and reservations written after a cleanup pass listed the pools.
+const orphanScanPeriod = 30 * time.Second
+
 // Start runs the claim controller worker after cache sync.
 func (cc *ClaimController) Start(stopChan <-chan struct{}) {
 	logging.Verbosef("starting IPAMClaim controller")
 	if ok := cache.WaitForCacheSync(stopChan, cc.areClaimsSynched, cc.areIPPoolsSynched); !ok {
 		logging.Verbosef("failed waiting for IPAMClaim caches to sync")
+	} else {
+		cc.enqueueOrphanedClaims()
 	}
 	go wait.Until(cc.worker, syncPeriod, stopChan)
+	go wait.Until(cc.enqueueOrphanedClaims, orphanScanPeriod, stopChan)
 }
 
 // Shutdown stops the claim workqueue.
@@ -137,6 +150,69 @@ func (cc *ClaimController) releaseClaimAllocations(ctx context.Context, claimRef
 		}
 	}
 	return nil
+}
+
+// enqueueOrphanedClaims queues release work for every claim reference still
+// stored on a pool or overlapping reservation whose IPAMClaim is gone.
+func (cc *ClaimController) enqueueOrphanedClaims() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	refs, err := cc.claimRefsInUse()
+	if err != nil {
+		logging.Errorf("failed scanning claim-backed reservations: %v", err)
+		return
+	}
+	for ref := range refs {
+		ns, name, ok := splitClaimRef(ref)
+		if !ok {
+			logging.Errorf("skipping malformed IPAMClaim reference %q", ref)
+			continue
+		}
+		_, err := cc.claimsClient.K8sV1alpha1().IPAMClaims(ns).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			logging.Verbosef("IPAMClaim %s no longer exists; queueing allocation release", ref)
+			cc.workqueue.Add(ref)
+			continue
+		}
+		if err != nil {
+			logging.Errorf("failed checking IPAMClaim %s: %v", ref, err)
+		}
+	}
+}
+
+func (cc *ClaimController) claimRefsInUse() (map[string]struct{}, error) {
+	refs := map[string]struct{}{}
+	client := wbclient.NewKubernetesClient(cc.wbClient, nil, cc.claimsClient)
+	pools, err := client.ListIPPools()
+	if err != nil {
+		return nil, fmt.Errorf("listing IP pools: %w", err)
+	}
+	for _, pool := range pools {
+		for _, r := range pool.Allocations() {
+			if r.IPAMClaimRef != "" {
+				refs[r.IPAMClaimRef] = struct{}{}
+			}
+		}
+	}
+	overlapping, err := client.ListOverlappingIPs()
+	if err != nil {
+		return nil, fmt.Errorf("listing overlapping IPs: %w", err)
+	}
+	for i := range overlapping {
+		if overlapping[i].Spec.IPAMClaimRef != "" {
+			refs[overlapping[i].Spec.IPAMClaimRef] = struct{}{}
+		}
+	}
+	return refs, nil
+}
+
+func splitClaimRef(ref string) (string, string, bool) {
+	ns, name, ok := strings.Cut(ref, "/")
+	if !ok || ns == "" || name == "" {
+		return "", "", false
+	}
+	return ns, name, true
 }
 
 func onClaimDelete(queue workqueue.TypedRateLimitingInterface[string], obj interface{}) {

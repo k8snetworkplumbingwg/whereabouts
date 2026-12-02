@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -338,12 +339,18 @@ func (c *KubernetesOverlappingRangeStore) UpdateOverlappingRangeAllocation(ctx c
 		_, err = c.client.WhereaboutsV1alpha1().OverlappingRangeIPReservations(c.namespace).Create(
 			ctx, clusteripres, metav1.CreateOptions{})
 		if err != nil && errors.IsAlreadyExists(err) {
-			// Claim take-over (or idempotent retry): refresh PodRef / IfName / claim on the
-			// existing overlapping reservation instead of failing create.
+			// Refresh PodRef / IfName / claim only when this pod or this claim
+			// already owns the reservation. A foreign owner keeps the address.
+			createErr := err
 			existing, getErr := c.client.WhereaboutsV1alpha1().OverlappingRangeIPReservations(c.namespace).Get(
 				ctx, normalizedIP, metav1.GetOptions{})
 			if getErr != nil {
 				return getErr
+			}
+			samePod := podRef != "" && existing.Spec.PodRef == podRef
+			sameClaim := claimRef != "" && existing.Spec.IPAMClaimRef == claimRef
+			if !samePod && !sameClaim {
+				return createErr
 			}
 			existing.Spec.PodRef = podRef
 			existing.Spec.IfName = ifName
@@ -618,6 +625,9 @@ func IPManagementKubernetesUpdate(ctx context.Context, mode int, ipam *Kubernete
 	skipOverlappingRangeUpdate := false
 	for _, ipRange := range ipamConf.IPRanges {
 		poolUpdateSucceeded := false
+		// Each range decides independently. A same-pod hit on one range must
+		// not suppress the overlapping reservation for a later range.
+		skipOverlappingRangeUpdate = false
 	RETRYLOOP:
 		for j := 0; j < storage.DatastoreRetries; j++ {
 			select {
@@ -706,9 +716,11 @@ func IPManagementKubernetesUpdate(ctx context.Context, mode int, ipam *Kubernete
 							continue
 						}
 
-						// Same pod: overlapping reservation already matches; no rewrite needed.
-						// Same claim / different pod: refresh PodRef (and related fields) on take-over.
-						if samePod {
+						// Skip the rewrite only when the overlapping reservation already
+						// carries this claim. A same-pod reservation that is not yet
+						// tagged must be updated, or orphan cleanup can drop it while
+						// the claim-backed pool allocation is kept.
+						if samePod && overlappingRangeIPReservation.Spec.IPAMClaimRef == claimRef {
 							skipOverlappingRangeUpdate = true
 						}
 					}
@@ -788,20 +800,51 @@ func IPManagementKubernetesUpdate(ctx context.Context, mode int, ipam *Kubernete
 		newips = append(newips, newip)
 	}
 
-	if mode == whereaboutstypes.Allocate && ipamConf.HasIPAMClaim() && len(preferredClaimIPs) == 0 {
-		if err := ipamclaim.PersistClaimIPs(requestCtx, ipam.ipamClaimsClient, ipamConf, newips); err != nil {
+	// Persist records the addresses on first allocation and refreshes ownerPod
+	// when they are reused. A failed write is retried until the claim status
+	// holds the IPs or the ADD context expires. One warning event is emitted
+	// when that backoff starts.
+	if mode == whereaboutstypes.Allocate && ipamConf.HasIPAMClaim() {
+		if err := ipamclaim.PersistClaimIPs(requestCtx, ipam.ipamClaimsClient, ipamConf, newips, func() {
+			ipam.emitClaimBackoffEvent(ipamConf, claimRef, "status update failed; retrying until status.ips is persisted")
+		}); err != nil {
 			logging.Errorf("Failed to persist IPs on IPAMClaim %s: %v", claimRef, err)
-			return newips, err
-		}
-	} else if mode == whereaboutstypes.Allocate && ipamConf.HasIPAMClaim() {
-		// Reuse path: still refresh ownerPod on the claim.
-		if err := ipamclaim.PersistClaimIPs(requestCtx, ipam.ipamClaimsClient, ipamConf, newips); err != nil {
-			logging.Errorf("Failed to update ownerPod on IPAMClaim %s: %v", claimRef, err)
 			return newips, err
 		}
 	}
 
 	return newips, err
+}
+
+func (ipam *KubernetesIPAM) emitClaimBackoffEvent(ipamConf whereaboutstypes.IPAMConfig, claimRef, reason string) {
+	if ipam == nil || ipam.clientSet == nil || ipamConf.PodNamespace == "" || ipamConf.PodName == "" {
+		logging.Errorf("IPAMClaim backoff for pod %s/%s claim %s: %s", ipamConf.PodNamespace, ipamConf.PodName, claimRef, reason)
+		return
+	}
+	now := metav1.Now()
+	event := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      fmt.Sprintf("%s.%x", ipamConf.PodName, now.UnixNano()),
+			Namespace: ipamConf.PodNamespace,
+		},
+		InvolvedObject: corev1.ObjectReference{
+			Kind:      "Pod",
+			Namespace: ipamConf.PodNamespace,
+			Name:      ipamConf.PodName,
+		},
+		Reason:         "IPAMClaimBackoff",
+		Message:        fmt.Sprintf("Pod %s/%s is backing off for IPAMClaim %s: %s", ipamConf.PodNamespace, ipamConf.PodName, claimRef, reason),
+		Type:           corev1.EventTypeWarning,
+		FirstTimestamp: now,
+		LastTimestamp:  now,
+		Count:          1,
+		Source:         corev1.EventSource{Component: "whereabouts"},
+	}
+	eventCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := ipam.clientSet.CoreV1().Events(ipamConf.PodNamespace).Create(eventCtx, event, metav1.CreateOptions{}); err != nil {
+		logging.Errorf("failed to emit IPAMClaim backoff event for pod %s/%s: %v", ipamConf.PodNamespace, ipamConf.PodName, err)
+	}
 }
 
 func wbNamespaceFromCtx(ctx *clientcmdapi.Context) string {

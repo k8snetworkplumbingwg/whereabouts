@@ -516,6 +516,111 @@ var _ = Describe("Allocation operations", func() {
 		Expect(ipamConfig.IPAMClaimReference).To(Equal("from-cni-args"))
 	})
 
+	Describe("claim reference precedence", func() {
+		It("prefers inline IPAM over the flat file", func() {
+			confPath := filepath.Join(tmpDir, "whereabouts.conf")
+			Expect(os.WriteFile(confPath, []byte(`{
+				"kubernetes": {"kubeconfig": "/etc/cni/net.d/whereabouts.d/whereabouts.kubeconfig"},
+				"ipam-claim-reference": "flat-claim",
+				"ipam-claim-namespace": "flat-ns"
+			}`), 0755)).To(Succeed())
+
+			conf := `{
+				"cniVersion": "0.3.1",
+				"name": "mynet",
+				"type": "ipvlan",
+				"ipam-claim-reference": "top-level-claim",
+				"args": {"cni": {"ipam-claim-reference": "args-claim"}},
+				"ipam": {
+					"type": "whereabouts",
+					"range": "192.168.1.0/24",
+					"configuration_path": "` + confPath + `",
+					"ipam-claim-reference": "inline-claim",
+					"ipam-claim-namespace": "inline-ns"
+				}
+			}`
+			ipamConfig, _, err := LoadIPAMConfig([]byte(conf), "K8S_POD_NAME=pod;K8S_POD_NAMESPACE=pod-ns")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ipamConfig.IPAMClaimReference).To(Equal("inline-claim"))
+			Expect(ipamConfig.IPAMClaimNamespace).To(Equal("inline-ns"))
+		})
+
+		It("prefers top-level CNI config over args.cni and the flat file", func() {
+			confPath := filepath.Join(tmpDir, "whereabouts.conf")
+			Expect(os.WriteFile(confPath, []byte(`{
+				"kubernetes": {"kubeconfig": "/etc/cni/net.d/whereabouts.d/whereabouts.kubeconfig"},
+				"ipam-claim-reference": "flat-claim",
+				"ipam-claim-namespace": "flat-ns"
+			}`), 0755)).To(Succeed())
+
+			conf := `{
+				"cniVersion": "0.3.1",
+				"name": "mynet",
+				"type": "ipvlan",
+				"ipam-claim-reference": "top-level-claim",
+				"args": {"cni": {"ipam-claim-reference": "args-claim"}},
+				"ipam": {
+					"type": "whereabouts",
+					"range": "192.168.1.0/24",
+					"configuration_path": "` + confPath + `"
+				}
+			}`
+			ipamConfig, _, err := LoadIPAMConfig([]byte(conf), "K8S_POD_NAME=pod;K8S_POD_NAMESPACE=pod-ns")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ipamConfig.IPAMClaimReference).To(Equal("top-level-claim"))
+			Expect(ipamConfig.IPAMClaimNamespace).To(Equal("pod-ns"))
+		})
+
+		It("prefers args.cni over the flat file", func() {
+			confPath := filepath.Join(tmpDir, "whereabouts.conf")
+			Expect(os.WriteFile(confPath, []byte(`{
+				"kubernetes": {"kubeconfig": "/etc/cni/net.d/whereabouts.d/whereabouts.kubeconfig"},
+				"ipam-claim-reference": "flat-claim",
+				"ipam-claim-namespace": "flat-ns"
+			}`), 0755)).To(Succeed())
+
+			conf := `{
+				"cniVersion": "0.3.1",
+				"name": "mynet",
+				"type": "ipvlan",
+				"args": {"cni": {"ipam-claim-reference": "args-claim"}},
+				"ipam": {
+					"type": "whereabouts",
+					"range": "192.168.1.0/24",
+					"configuration_path": "` + confPath + `"
+				}
+			}`
+			ipamConfig, _, err := LoadIPAMConfig([]byte(conf), "K8S_POD_NAME=pod;K8S_POD_NAMESPACE=pod-ns")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ipamConfig.IPAMClaimReference).To(Equal("args-claim"))
+			Expect(ipamConfig.IPAMClaimNamespace).To(Equal("pod-ns"))
+		})
+
+		It("uses the flat file when no CNI source sets a claim", func() {
+			confPath := filepath.Join(tmpDir, "whereabouts.conf")
+			Expect(os.WriteFile(confPath, []byte(`{
+				"kubernetes": {"kubeconfig": "/etc/cni/net.d/whereabouts.d/whereabouts.kubeconfig"},
+				"ipam-claim-reference": "flat-claim",
+				"ipam-claim-namespace": "flat-ns"
+			}`), 0755)).To(Succeed())
+
+			conf := `{
+				"cniVersion": "0.3.1",
+				"name": "mynet",
+				"type": "ipvlan",
+				"ipam": {
+					"type": "whereabouts",
+					"range": "192.168.1.0/24",
+					"configuration_path": "` + confPath + `"
+				}
+			}`
+			ipamConfig, _, err := LoadIPAMConfig([]byte(conf), "K8S_POD_NAME=pod;K8S_POD_NAMESPACE=pod-ns")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ipamConfig.IPAMClaimReference).To(Equal("flat-claim"))
+			Expect(ipamConfig.IPAMClaimNamespace).To(Equal("flat-ns"))
+		})
+	})
+
 	It("leaves claim fields empty when unset (legacy behavior)", func() {
 		confPath := filepath.Join(tmpDir, "whereabouts.conf")
 		Expect(os.WriteFile(confPath, []byte(`{

@@ -42,12 +42,19 @@ func ReferenceFromNetworkSelectionElements(elements []*nadv1.NetworkSelectionEle
 		}
 	}
 
-	// Single-element annotation with a claim: use it when ifName/network filters
-	// did not uniquely match (common for a single secondary attachment).
+	// Sole claim-bearing element: use it only when it does not explicitly target
+	// a different interface or network. A claim for another attachment must not
+	// be applied to this one.
 	var match string
 	count := 0
 	for _, el := range elements {
 		if el == nil || el.IPAMClaimReference == "" {
+			continue
+		}
+		if ifName != "" && el.InterfaceRequest != "" && el.InterfaceRequest != ifName {
+			continue
+		}
+		if networkName != "" && el.Name != "" && el.Name != networkName {
 			continue
 		}
 		match = el.IPAMClaimReference
