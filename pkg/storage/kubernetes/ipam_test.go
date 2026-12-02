@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
@@ -83,7 +84,7 @@ const (
 // newTestIPAM creates a KubernetesIPAM backed by a fake whereabouts client.
 func newTestIPAM(wbClient *fakewbclient.Clientset) *KubernetesIPAM {
 	return &KubernetesIPAM{
-		Client:      *NewKubernetesClient(wbClient, nil),
+		Client:      *NewKubernetesClient(wbClient, nil, nil),
 		Config:      whereaboutstypes.IPAMConfig{},
 		Namespace:   testNamespace,
 		ContainerID: testContainerID,
@@ -439,4 +440,60 @@ func TestToIPReservationListAndBackRoundTrip(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateOverlappingRangeAllocationOwnerCheck(t *testing.T) {
+	const ns = "kube-system"
+	ip := net.ParseIP("192.168.1.5")
+	name := NormalizeIP(ip, UnnamedNetwork)
+
+	t.Run("foreign owner is left unchanged", func(t *testing.T) {
+		existing := &whereaboutsv1alpha1.OverlappingRangeIPReservation{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: whereaboutsv1alpha1.OverlappingRangeIPReservationSpec{
+				PodRef:       "ns/other",
+				IfName:       "net1",
+				IPAMClaimRef: "ns/other-claim",
+			},
+		}
+		client := fakewbclient.NewSimpleClientset(existing)
+		store := &KubernetesOverlappingRangeStore{client: client, namespace: ns}
+
+		err := store.UpdateOverlappingRangeAllocation(context.Background(), whereaboutstypes.Allocate, ip, "ns/pod", "net1", UnnamedNetwork, "ns/claim")
+		if !k8serrors.IsAlreadyExists(err) {
+			t.Fatalf("expected AlreadyExists, got %v", err)
+		}
+		got, getErr := client.WhereaboutsV1alpha1().OverlappingRangeIPReservations(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if got.Spec.PodRef != "ns/other" || got.Spec.IPAMClaimRef != "ns/other-claim" {
+			t.Fatalf("foreign reservation was overwritten: %+v", got.Spec)
+		}
+	})
+
+	t.Run("same claim refreshes the pod", func(t *testing.T) {
+		existing := &whereaboutsv1alpha1.OverlappingRangeIPReservation{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: whereaboutsv1alpha1.OverlappingRangeIPReservationSpec{
+				PodRef:       "ns/old",
+				IfName:       "net1",
+				IPAMClaimRef: "ns/claim",
+			},
+		}
+		client := fakewbclient.NewSimpleClientset(existing)
+		store := &KubernetesOverlappingRangeStore{client: client, namespace: ns}
+
+		err := store.UpdateOverlappingRangeAllocation(context.Background(), whereaboutstypes.Allocate, ip, "ns/new", "net1", UnnamedNetwork, "ns/claim")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, getErr := client.WhereaboutsV1alpha1().OverlappingRangeIPReservations(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		if got.Spec.PodRef != "ns/new" || got.Spec.IPAMClaimRef != "ns/claim" {
+			t.Fatalf("expected pod refresh, got %+v", got.Spec)
+		}
+	})
 }
