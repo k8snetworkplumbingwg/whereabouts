@@ -1,6 +1,8 @@
 package reconciler
 
 import (
+	"errors"
+
 	"github.com/k8snetworkplumbingwg/whereabouts/pkg/logging"
 )
 
@@ -14,23 +16,22 @@ func ReconcileIPs(errorChan chan error) {
 		return
 	}
 
+	errorChan <- reconcileIPsWithLooper(ipReconcileLoop)
+}
+
+func reconcileIPsWithLooper(ipReconcileLoop *ReconcileLooper) error {
 	cleanedUpIps, err := ipReconcileLoop.ReconcileIPPools()
 	if err != nil {
 		_ = logging.Errorf("failed to clean up IP for allocations: %v", err)
-		errorChan <- err
-		return
 	}
 
 	if len(cleanedUpIps) > 0 {
 		logging.Debugf("successfully cleanup IPs: %+v", cleanedUpIps)
 	} else {
-		logging.Debugf("no IP addresses to cleanup")
+		logging.Debugf("no IP addresses were cleaned up")
 	}
 
-	if err := ipReconcileLoop.ReconcileOverlappingIPAddresses(); err != nil {
-		errorChan <- err
-		return
-	}
+	overlappingErr := ipReconcileLoop.ReconcileOverlappingIPAddresses()
 
-	errorChan <- nil
+	return errors.Join(err, overlappingErr)
 }

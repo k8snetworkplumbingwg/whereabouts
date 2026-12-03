@@ -3,6 +3,7 @@ package reconciler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -16,10 +17,13 @@ import (
 	"github.com/k8snetworkplumbingwg/whereabouts/pkg/types"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sclient "k8s.io/client-go/kubernetes"
 	fakek8sclient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	wbclient "github.com/k8snetworkplumbingwg/whereabouts/pkg/generated/clientset/versioned"
 	fakewbclient "github.com/k8snetworkplumbingwg/whereabouts/pkg/generated/clientset/versioned/fake"
@@ -380,8 +384,9 @@ var _ = Describe("Whereabouts IP reconciler", func() {
 
 // mock the pool
 type dummyPool struct {
-	orphans []types.IPReservation
-	pool    v1alpha1.IPPool
+	orphans   []types.IPReservation
+	pool      v1alpha1.IPPool
+	updateErr error
 }
 
 func (dp dummyPool) Allocations() []types.IPReservation {
@@ -389,7 +394,15 @@ func (dp dummyPool) Allocations() []types.IPReservation {
 }
 
 func (dp dummyPool) Update(context.Context, []types.IPReservation) error {
-	return nil
+	return dp.updateErr
+}
+
+type temporaryUpdateError struct {
+	error
+}
+
+func (temporaryUpdateError) Temporary() bool {
+	return true
 }
 
 var _ = Describe("IPReconciler", func() {
@@ -461,6 +474,131 @@ var _ = Describe("IPReconciler", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(reconciledIPs).To(ConsistOf([]net.IP{net.ParseIP("192.168.14.2")}))
 			})
+		})
+	})
+
+	Context("when updating IP pools", func() {
+		It("skips temporary update errors and continues with the next pool", func() {
+			firstReservations := generateIPReservation("198.51.100.1", "default/pod1")
+			secondReservations := generateIPReservation("198.51.100.2", "default/pod2")
+			firstPool := OrphanedIPReservations{
+				Pool: dummyPool{
+					orphans:   firstReservations,
+					updateErr: fmt.Errorf("patch failed: %w", temporaryUpdateError{errors.New("resource version changed")}),
+				},
+				Allocations: firstReservations,
+			}
+			secondPool := OrphanedIPReservations{
+				Pool:        dummyPool{orphans: secondReservations},
+				Allocations: secondReservations,
+			}
+
+			reconciler := newIPReconciler(firstPool, secondPool)
+			reconciledIPs, err := reconciler.ReconcileIPPools()
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(reconciledIPs).To(Equal([]net.IP{net.ParseIP("198.51.100.2")}))
+		})
+
+		It("returns permanent update errors and continues with the next pool", func() {
+			firstReservations := generateIPReservation("198.51.100.1", "default/pod1")
+			secondReservations := generateIPReservation("198.51.100.2", "default/pod2")
+			firstPool := OrphanedIPReservations{
+				Pool:        dummyPool{orphans: firstReservations, updateErr: errors.New("permanent update failure")},
+				Allocations: firstReservations,
+			}
+			secondPool := OrphanedIPReservations{
+				Pool:        dummyPool{orphans: secondReservations},
+				Allocations: secondReservations,
+			}
+
+			reconciler := newIPReconciler(firstPool, secondPool)
+			reconciledIPs, err := reconciler.ReconcileIPPools()
+
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("permanent update failure"))
+			Expect(reconciledIPs).To(Equal([]net.IP{net.ParseIP("198.51.100.2")}))
+		})
+
+		It("continues overlapping IP cleanup after a pool update error", func() {
+			reservations := generateIPReservation("198.51.100.1", "default/pod1")
+			pool := OrphanedIPReservations{
+				Pool:        dummyPool{orphans: reservations, updateErr: errors.New("permanent update failure")},
+				Allocations: reservations,
+			}
+			overlap := generateClusterWideIPReservation("default", "198.51.100.1", "default/pod1")
+			wbClient := fakewbclient.NewSimpleClientset(overlap)
+			reconciler := newIPReconciler(pool)
+			reconciler.k8sClient = *kubernetes.NewKubernetesClient(wbClient, fakek8sclient.NewSimpleClientset())
+			reconciler.orphanedClusterWideIPs = []v1alpha1.OverlappingRangeIPReservation{*overlap}
+
+			err := reconcileIPsWithLooper(reconciler)
+
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("permanent update failure"))
+			remainingOverlaps, listErr := wbClient.WhereaboutsV1alpha1().OverlappingRangeIPReservations("default").List(context.Background(), metav1.ListOptions{})
+			Expect(listErr).NotTo(HaveOccurred())
+			Expect(remainingOverlaps.Items).To(BeEmpty())
+		})
+
+		It("returns errors from both cleanup phases", func() {
+			reservations := generateIPReservation("198.51.100.1", "default/pod1")
+			pool := OrphanedIPReservations{
+				Pool:        dummyPool{orphans: reservations, updateErr: errors.New("permanent update failure")},
+				Allocations: reservations,
+			}
+			overlap := generateClusterWideIPReservation("default", "198.51.100.1", "default/pod1")
+			wbClient := fakewbclient.NewSimpleClientset()
+			wbClient.PrependReactor("delete", "overlappingrangeipreservations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("overlap delete failure")
+			})
+			reconciler := newIPReconciler(pool)
+			reconciler.k8sClient = *kubernetes.NewKubernetesClient(wbClient, fakek8sclient.NewSimpleClientset())
+			reconciler.orphanedClusterWideIPs = []v1alpha1.OverlappingRangeIPReservation{*overlap}
+
+			err := reconcileIPsWithLooper(reconciler)
+
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("permanent update failure"))
+			Expect(err.Error()).To(ContainSubstring("could not reconcile cluster wide IPs"))
+		})
+
+		It("treats an already deleted overlapping IP reservation as reconciled", func() {
+			overlap := generateClusterWideIPReservation("default", "198.51.100.1", "default/pod1")
+			reconciler := newIPReconciler()
+			reconciler.k8sClient = *kubernetes.NewKubernetesClient(fakewbclient.NewSimpleClientset(), fakek8sclient.NewSimpleClientset())
+			reconciler.orphanedClusterWideIPs = []v1alpha1.OverlappingRangeIPReservation{*overlap}
+
+			Expect(reconciler.ReconcileOverlappingIPAddresses()).To(Succeed())
+		})
+
+		It("treats a replaced overlapping IP reservation as reconciled", func() {
+			overlap := generateClusterWideIPReservation("default", "198.51.100.1", "default/pod1")
+			overlap.UID = "stale-uid"
+			wbClient := fakewbclient.NewSimpleClientset()
+
+			var deleteOptions metav1.DeleteOptions
+			wbClient.PrependReactor("delete", "overlappingrangeipreservations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				deleteAction, ok := action.(k8stesting.DeleteAction)
+				Expect(ok).To(BeTrue())
+				if ok {
+					deleteOptions = deleteAction.GetDeleteOptions()
+				}
+				return true, nil, apierrors.NewConflict(
+					schema.GroupResource{Resource: "overlappingrangeipreservations"},
+					overlap.GetName(),
+					errors.New("UID precondition mismatch"),
+				)
+			})
+
+			reconciler := newIPReconciler()
+			reconciler.k8sClient = *kubernetes.NewKubernetesClient(wbClient, fakek8sclient.NewSimpleClientset())
+			reconciler.orphanedClusterWideIPs = []v1alpha1.OverlappingRangeIPReservation{*overlap}
+
+			Expect(reconciler.ReconcileOverlappingIPAddresses()).To(Succeed())
+			Expect(deleteOptions.Preconditions).NotTo(BeNil())
+			Expect(deleteOptions.Preconditions.UID).NotTo(BeNil())
+			Expect(*deleteOptions.Preconditions.UID).To(Equal(overlap.UID))
 		})
 	})
 })
