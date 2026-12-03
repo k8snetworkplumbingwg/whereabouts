@@ -2,12 +2,14 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	whereaboutsv1alpha1 "github.com/k8snetworkplumbingwg/whereabouts/pkg/api/whereabouts.cni.cncf.io/v1alpha1"
 	"github.com/k8snetworkplumbingwg/whereabouts/pkg/logging"
@@ -173,6 +175,7 @@ func (rl ReconcileLooper) ReconcileIPPools() ([]net.IP, error) {
 	}
 
 	var totalCleanedUpIps []net.IP
+	var updateErrors []error
 	for _, orphanedIP := range rl.orphanedIPs {
 		currentIPReservations := orphanedIP.Pool.Allocations()
 
@@ -199,7 +202,16 @@ func (rl ReconcileLooper) ReconcileIPPools() ([]net.IP, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), storage.RequestTimeout)
 			if err := orphanedIP.Pool.Update(ctx, currentIPReservations); err != nil {
 				cancel()
-				return nil, logging.Errorf("failed to update the reservation list: %v", err)
+				var temporaryErr storage.Temporary
+				if errors.As(err, &temporaryErr) && temporaryErr.Temporary() {
+					// Another writer changed this pool after the reconciler read it. Leave
+					// the pool untouched here so a later run can work from a fresh snapshot.
+					logging.Debugf("skipping IP pool update after a temporary error: %v", err)
+					continue
+				}
+
+				updateErrors = append(updateErrors, logging.Errorf("failed to update the reservation list: %v", err))
+				continue
 			}
 
 			cancel()
@@ -207,7 +219,7 @@ func (rl ReconcileLooper) ReconcileIPPools() ([]net.IP, error) {
 		}
 	}
 
-	return totalCleanedUpIps, nil
+	return totalCleanedUpIps, errors.Join(updateErrors...)
 }
 
 func (rl *ReconcileLooper) findClusterWideIPReservations() error {
@@ -239,6 +251,10 @@ func (rl ReconcileLooper) ReconcileOverlappingIPAddresses() error {
 
 	for _, overlappingIPStruct := range rl.orphanedClusterWideIPs {
 		if err := rl.k8sClient.DeleteOverlappingIP(&overlappingIPStruct); err != nil {
+			if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+				logging.Verbosef("overlapping IP reservation [%s] was already removed or replaced", overlappingIPStruct.GetName())
+				continue
+			}
 			logging.Errorf("failed to remove cluster wide IP: %s", overlappingIPStruct.GetName())
 			failedReconciledClusterWideIPs = append(failedReconciledClusterWideIPs, overlappingIPStruct.GetName())
 			continue

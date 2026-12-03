@@ -134,6 +134,7 @@ func (i *Client) DeleteOverlappingIP(clusterWideIP *whereaboutsv1alpha1.Overlapp
 	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), storage.RequestTimeout)
 	defer cancel()
 
+	deleteOptions := metav1.NewPreconditionDeleteOptions(string(clusterWideIP.GetUID()))
 	return i.client.WhereaboutsV1alpha1().OverlappingRangeIPReservations(clusterWideIP.GetNamespace()).Delete(
-		ctxWithTimeout, clusterWideIP.GetName(), metav1.DeleteOptions{})
+		ctxWithTimeout, clusterWideIP.GetName(), *deleteOptions)
 }
