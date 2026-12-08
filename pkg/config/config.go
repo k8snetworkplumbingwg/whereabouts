@@ -318,8 +318,8 @@ func LoadIPAMConfiguration(bytes []byte, envArgs string, extraConfigPaths ...str
 			return nil, err
 		}
 
-		if len(pluginConfigList.Plugins) == 0 {
-			return nil, fmt.Errorf("NetworkAttachmentDefinition config list contains no plugins")
+		if len(pluginConfigList.Plugins) == 0 || pluginConfigList.Plugins[0] == nil {
+			return nil, NewInvalidPluginError("none (configuration list has no usable first plugin)")
 		}
 		pluginConfigList.Plugins[0].CNIVersion = pluginConfig.CNIVersion
 		firstPluginBytes, err := json.Marshal(pluginConfigList.Plugins[0])
