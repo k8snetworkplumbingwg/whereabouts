@@ -968,6 +968,8 @@ func TestDivideRangeBySize(t *testing.T) {
 			sliceSize:      "10",
 			expectedResult: []string{"10.0.0.0/10", "10.64.0.0/10", "10.128.0.0/10", "10.192.0.0/10"},
 		},
+		{name: "non-numeric prefix", netRange: "10.0.0.0/8", sliceSize: "/invalid", expectError: true},
+		{name: "one address", netRange: "192.0.2.5/32", sliceSize: "/32", expectedResult: []string{"192.0.2.5/32"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
