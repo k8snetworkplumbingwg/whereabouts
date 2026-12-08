@@ -124,6 +124,24 @@ var _ = Describe("IPControlLoop", func() {
 				wbClient = fakewbclient.NewSimpleClientset(dummyNetworkPool)
 			})
 
+			It("reports an IP cleanup failure when the configuration list is empty", func() {
+				emptyList := fmt.Sprintf(`{"cniVersion":"0.3.1","name":%q,"plugins":[]}`, networkName)
+				attachments, err := newFakeNetAttachDefClient(namespace, netAttachDef(networkName, namespace, emptyList))
+				Expect(err).NotTo(HaveOccurred())
+
+				stopChannel := make(chan struct{})
+				defer close(stopChannel)
+				eventRecorder := record.NewFakeRecorder(1)
+				clientWithoutPod := fakek8sclient.NewSimpleClientset(node)
+				controller, err := newDummyPodController(clientWithoutPod, wbClient, attachments, stopChannel, cniConfigDir, eventRecorder)
+				Expect(err).NotTo(HaveOccurred())
+				defer controller.Shutdown()
+				Expect(controller.garbageCollectPodIPs(pod)).To(MatchError(ContainSubstring("config list contains no plugins")))
+
+				onPodDelete(controller.workqueue, pod)
+				Eventually(eventRecorder.Events).Should(Receive(ContainSubstring("Warning " + addressGarbageCollectionFailed)))
+			})
+
 			Context("the network attachment is available", func() {
 				var (
 					eventRecorder      *record.FakeRecorder
