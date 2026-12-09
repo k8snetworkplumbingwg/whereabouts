@@ -1,7 +1,6 @@
 # Persistent IPs for KubeVirt VMs via IPAMClaim
 
-Status: **Proposed**. Implementation follows in
-[whereabouts#742](https://github.com/k8snetworkplumbingwg/whereabouts/pull/742).
+Status: **Proposed**.
 
 KubeVirt VMs on a Multus network that uses Whereabouts lose their address when
 the `virt-launcher` pod is recreated. The allocation is stored against the pod,
@@ -51,35 +50,40 @@ An `IPAMClaim` (`k8s.cni.cncf.io/v1alpha1`) has:
   allocation.
 - `status.ownerPod`: the pod currently using the claim.
 
-On CNI ADD, if the attachment names a claim:
+The claim is per pod, so it is not part of the NetworkAttachmentDefinition.
+Multus passes that definition on stdin and the pod identity in `CNI_ARGS`.
+The whereabouts plugin uses the pod name and namespace to read the pod, and
+takes `ipam-claim-reference` from the network-selection element for this
+attachment. If stdin also carries the field, it must be the same name. No name
+means today's pod-scoped allocation. A missing claim, an invalid name, or two
+different names fails the ADD and writes nothing. The value is the claim's
+`metadata.name` in the pod namespace.
 
-1. Read the claim name and load the claim in the pod's namespace. There is no
-   cross-namespace lookup.
-2. `spec.network` must match this attachment. If `spec.interface` is set, it
-   must match this interface. Otherwise fail the ADD and write nothing.
-3. If `status.ips` is already set, reserve those addresses again for the new
-   pod. Otherwise allocate one address per range in this IPAM config. The usual
-   case is one IPv4 range and one IPv6 range. Each range is its own IPPool
-   (`network_name` plus the range). The allocation is stored in that pool.
-4. After the pool reservation exists, write `status.ips` and `status.ownerPod`.
-   Do not publish a partial set.
+On CNI ADD, when that name is present, the whereabouts plugin:
 
-On CNI DEL, a reservation tagged with a claim is kept. The address is released
-only when the claim itself is gone.
+1. Loads the claim in the pod's namespace. There is no cross-namespace lookup.
+2. Requires `spec.network` to match this attachment. If `spec.interface` is
+   set and differs from this interface, fails the ADD and writes nothing. An
+   empty `spec.interface` is not a conflict.
+3. If `status.ips` is already set, reserves those addresses for the new pod.
+   Otherwise allocates one address per configured range: one address for a
+   single stack, or the IPv4 address and the IPv6 address for dual stack. Each
+   range is its own IPPool (`network_name` plus the range).
+4. Writes `status.ips` and `status.ownerPod` only after every configured range
+   has a reservation. If any range cannot be allocated, fails the ADD and
+   leaves `status.ips` unchanged.
 
-### How the claim name is passed
+On CNI DEL, the same plugin does not free a reservation tagged with a claim.
 
-Any component that attaches the pod may set `ipam-claim-reference` to the claim
-name. Whereabouts reads that name from the CNI configuration and if it is not
-there, from the pod's network-selection annotation. No name means today's
-pod-scoped allocation. A present but invalid name or two different names,
-fails the ADD. The value is the claim name only, not `namespace/name`.
+### Changes to IPPool (`whereabouts.cni.cncf.io`)
 
-### What is stored on the pool
+Two fields are added to each allocation:
 
-The pool row records the claim name and the claim UID. The UID is what makes a
-recreated claim a different owner: same name, new object, must not inherit the
-old address.
+- `ipamclaimuid` is `metadata.uid`. This is the owner. A new object with the
+  same name has a new UID and must not inherit the address.
+- `ipamclaimref` is `namespace/name`. It lets an operator see which claim the
+  row belongs to, and lets the controller `Get` that object. It is not a
+  second ownership key.
 
 ```yaml
 spec:
@@ -91,24 +95,27 @@ spec:
 ```
 
 `PodRef` stays the pod reference. Rows with no claim fields stay pod-scoped.
+When overlapping ranges are enabled, the overlapping reservation carries the
+same claim UID as the pool row. It is not overwritten while a pod already
+holds that IP.
 
 ### Reconciler
 
-The CNI binary only adds and deletes. A controller keeps the claim and the pool
-in line, including after a missed delete event.
+The whereabouts CNI plugin runs for pod ADD and DEL. It is not invoked when
+the IPAMClaim object is deleted.
 
-It repairs a claim only when `spec.network` is a Whereabouts network. Claims
-for any other provider are ignored, so their addresses are not reserved here.
-If the network cannot be read because of an API error, retry and do not
+A controller shipped with Whereabouts frees the pool rows, and the matching
+overlapping-range reservation, whose `ipamclaimuid` no longer exists. That covers a claim delete the controller missed while it was down.
+It starts from Whereabouts pool rows, not from every IPAMClaim in the cluster,
+so a claim for another network is never considered. It does not rewrite
+`status.ips`.
+
+Deleting the claim frees the row even if a pod still has the address
+configured. The address can then be given to another attachment. The workload
+controller must delete the claim only after that pod's network teardown.
+Whereabouts does not keep a reservation for a claim that is already gone. If
+the claim lookup hits an API error, the controller retries and does not
 release.
-
-The pool row is the allocation. `status.ips` is written only when every
-configured range has a reservation. The controller does not take an address
-that another live claim, or a live pod, already holds. When overlapping ranges
-are enabled, the overlapping reservation follows the pool row for the same
-claim and UID. It is not overwritten when a pod already holds that IP. When
-the claim is gone, the controller frees the pool row and the overlapping
-reservation.
 
 ### RBAC
 
@@ -119,17 +126,19 @@ ADD that names a claim fails. It does not fall back to a normal allocation.
 
 ### Lifecycle
 
-1. A controller creates an `IPAMClaim` with empty `status.ips` and sets
-   `ipam-claim-reference` on the pod.
-2. The first ADD allocates, tags the pool row with the claim name and UID, and
-   writes `status.ips`.
+1. The workload controller, not Whereabouts, creates an `IPAMClaim` with empty
+   `status.ips` and sets `ipam-claim-reference` on the pod.
+2. The first ADD allocates, tags the pool row with the claim UID and name, and
+   writes `status.ips` only once every configured range has a reservation.
 3. Deleting the pod does not free that row.
 4. A replacement pod with the same claim gets the same address, including while
    the first pod still exists. That overlap is the live-migration case: the
    new pod is up on another node before the old one is removed. The pool row
    stays on the same claim UID and then points at the new pod. The claim still
    lists the original addresses.
-5. Deleting the claim frees the pool row and the overlapping reservation.
+5. Deleting the claim frees the pool row and the overlapping reservation, even
+   if a pod still exists. The workload controller deletes the claim only after
+   that pod's network teardown.
 
 The implementation PR adds this as an e2e test in the whereabouts repo, with
 no KubeVirt. It keeps the claimed IP when the first pod is removed after its
