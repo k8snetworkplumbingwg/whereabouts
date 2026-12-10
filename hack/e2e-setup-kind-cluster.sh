@@ -104,12 +104,6 @@ with_timeout() {
 }
 
 retry() {
-  local on_first_failure=
-  if [[ $1 == --on-first-failure ]]; then
-    on_first_failure=$2
-    shift 2
-  fi
-
   local status=0
   local retries=${RETRY_MAX:=5}
   local delay=${INTERVAL:=5}
@@ -123,10 +117,6 @@ retry() {
     if [ $status -eq 0 ]; then
       break;
     fi
-    if [[ -n $on_first_failure ]]; then
-      "$on_first_failure"
-      on_first_failure=
-    fi
     echo "Exit code: '$status'. Sleeping '$delay' seconds before retrying"
     sleep $delay
     let retries--
@@ -138,8 +128,8 @@ dump_whereabouts_deployment_diagnostics() {
   local selector='app in (whereabouts-controller,whereabouts-reconciler)'
 
   echo "## Whereabouts deployment and pod status"
-  kubectl -n kube-system describe deployment whereabouts-controller whereabouts-reconciler --request-timeout=10s || true
-  kubectl -n kube-system describe pods -l "$selector" --request-timeout=10s || true
+  kubectl -n kube-system describe deployment whereabouts-controller whereabouts-reconciler --show-events=true --request-timeout=10s || true
+  kubectl -n kube-system describe pods -l "$selector" --show-events=true --request-timeout=10s || true
   echo "## Whereabouts container logs"
   kubectl -n kube-system logs -l "$selector" --all-containers --prefix --tail=100 --request-timeout=10s || true
   echo "## Whereabouts logs from previous containers"
@@ -190,8 +180,11 @@ done
 # deployment has an extra indent, so handle it outside the loop
 insert_image_pull_policy '          ' "$ROOT/doc/crds/node-slice-controller.yaml" | retry kubectl apply -f -
 retry kubectl wait -n kube-system --for=condition=ready -l app=whereabouts pod --timeout=$TIMEOUT_K8
-retry --on-first-failure dump_whereabouts_deployment_diagnostics \
-  kubectl wait -n kube-system --for=condition=ready -l app=whereabouts-controller pod --timeout=$TIMEOUT_K8
-retry --on-first-failure dump_whereabouts_deployment_diagnostics \
-  kubectl wait -n kube-system --for=condition=ready -l app=whereabouts-reconciler pod --timeout=$TIMEOUT_K8
-echo "## done"
+if kubectl wait -n kube-system --for=condition=Available --timeout=2m \
+  deployment/whereabouts-controller deployment/whereabouts-reconciler; then
+  echo "## done"
+else
+  status=$?
+  dump_whereabouts_deployment_diagnostics
+  exit "$status"
+fi
