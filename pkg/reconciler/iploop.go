@@ -8,6 +8,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	whereaboutsv1alpha1 "github.com/k8snetworkplumbingwg/whereabouts/pkg/api/whereabouts.cni.cncf.io/v1alpha1"
 	"github.com/k8snetworkplumbingwg/whereabouts/pkg/logging"
@@ -104,8 +105,13 @@ func (rl ReconcileLooper) isOrphanedIP(podRef string, ip string) bool {
 
 				for retries < storage.PodRefreshRetries {
 					retries += 1
-					podToMatch = rl.refreshPod(livePodRef)
-					if podToMatch == nil {
+					var err error
+					podToMatch, err = rl.refreshPod(livePodRef)
+					if err != nil {
+						// The pod may still be using the IP: keep it, and retry on the next run.
+						logging.Debugf("Keeping IP %s, could not refresh Pod %s", ip, livePodRef)
+						return true
+					} else if podToMatch == nil {
 						logging.Debugf("Cleaning up...")
 						return false
 					} else if podToMatch.phase != v1.PodPending {
@@ -130,22 +136,25 @@ func (rl ReconcileLooper) isOrphanedIP(podRef string, ip string) bool {
 	return false
 }
 
-func (rl ReconcileLooper) refreshPod(podRef string) *podWrapper {
+// refreshPod returns a nil pod, without an error, when the pod no longer exists.
+func (rl ReconcileLooper) refreshPod(podRef string) (*podWrapper, error) {
 	namespace, podName := splitPodRef(podRef)
 	if namespace == "" || podName == "" {
-		logging.Errorf("Invalid podRef format: %s", podRef)
-		return nil
+		return nil, logging.Errorf("Invalid podRef format: %s", podRef)
 	}
 
 	pod, err := rl.k8sClient.GetPod(namespace, podName)
+	if apierrors.IsNotFound(err) {
+		logging.Debugf("Pod %s no longer exists", podRef)
+		return nil, nil
+	}
 	if err != nil {
-		logging.Errorf("Failed to refresh Pod %s: %s\n", podRef, err)
-		return nil
+		return nil, logging.Errorf("Failed to refresh Pod %s: %s", podRef, err)
 	}
 
 	wrappedPod := wrapPod(*pod)
 	logging.Debugf("Got refreshed pod: %v", wrappedPod)
-	return wrappedPod
+	return wrappedPod, nil
 }
 
 func splitPodRef(podRef string) (string, string) {
