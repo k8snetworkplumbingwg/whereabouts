@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	. "github.com/onsi/ginkgo"
+	"github.com/onsi/ginkgo/extensions/table"
 	. "github.com/onsi/gomega"
 
 	multusv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -16,10 +17,12 @@ import (
 	"github.com/k8snetworkplumbingwg/whereabouts/pkg/types"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sclient "k8s.io/client-go/kubernetes"
 	fakek8sclient "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	wbclient "github.com/k8snetworkplumbingwg/whereabouts/pkg/generated/clientset/versioned"
 	fakewbclient "github.com/k8snetworkplumbingwg/whereabouts/pkg/generated/clientset/versioned/fake"
@@ -375,6 +378,83 @@ var _ = Describe("Whereabouts IP reconciler", func() {
 		It("can be reconciled", func() {
 			Expect(reconcileLooper.ReconcileIPPools()).NotTo(BeEmpty())
 		})
+	})
+
+	Context("a pod in pending state which cannot be refreshed", func() {
+		table.DescribeTable("only releases its IPs when the pod is gone",
+			func(refreshErr error, expectedReservations int) {
+				k8sClient := fakek8sclient.NewSimpleClientset(generatePendingPod(namespace, podName))
+				k8sClient.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, refreshErr
+				})
+				pool := generateIPPoolSpec(ipRange, namespace, "pool1", podName)
+				wbClient := fakewbclient.NewSimpleClientset(
+					pool,
+					generateClusterWideIPReservation(namespace, firstIPInRange, fmt.Sprintf("%s/%s", namespace, podName)))
+
+				looper, err := NewReconcileLooperWithClient(kubernetes.NewKubernetesClient(wbClient, k8sClient))
+				Expect(err).NotTo(HaveOccurred())
+				_, err = looper.ReconcileIPPools()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(looper.ReconcileOverlappingIPAddresses()).To(Succeed())
+
+				updatedPool, err := wbClient.WhereaboutsV1alpha1().IPPools(namespace).Get(context.TODO(), pool.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updatedPool.Spec.Allocations).To(HaveLen(expectedReservations))
+				reservations, err := wbClient.WhereaboutsV1alpha1().OverlappingRangeIPReservations(namespace).List(context.TODO(), metav1.ListOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reservations.Items).To(HaveLen(expectedReservations))
+			},
+			table.Entry("keeps them on a server timeout", apierrors.NewServerTimeout(v1.Resource("pods"), "get", 1), 1),
+			table.Entry("keeps them when throttled", apierrors.NewTooManyRequests("slow down", 1), 1),
+			table.Entry("releases them when the pod is not found", apierrors.NewNotFound(v1.Resource("pods"), podName), 0),
+		)
+	})
+
+	Context("two pending pods in the same pool, one which cannot be refreshed and one which is gone", func() {
+		const (
+			secondIPInRange    = "10.10.10.2"
+			unreachablePodName = "pod1"
+			missingPodName     = "pod2"
+		)
+
+		table.DescribeTable("only releases the IPs of the missing pod",
+			func(refreshErr error) {
+				k8sClient := fakek8sclient.NewSimpleClientset(
+					generatePendingPod(namespace, unreachablePodName),
+					generatePendingPod(namespace, missingPodName))
+				k8sClient.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() == unreachablePodName {
+						return true, nil, refreshErr
+					}
+					return true, nil, apierrors.NewNotFound(v1.Resource("pods"), missingPodName)
+				})
+				unreachablePodRef := fmt.Sprintf("%s/%s", namespace, unreachablePodName)
+				pool := generateIPPoolSpec(ipRange, namespace, "pool1", unreachablePodName, missingPodName)
+				wbClient := fakewbclient.NewSimpleClientset(
+					pool,
+					generateClusterWideIPReservation(namespace, firstIPInRange, unreachablePodRef),
+					generateClusterWideIPReservation(namespace, secondIPInRange, fmt.Sprintf("%s/%s", namespace, missingPodName)))
+
+				looper, err := NewReconcileLooperWithClient(kubernetes.NewKubernetesClient(wbClient, k8sClient))
+				Expect(err).NotTo(HaveOccurred())
+				_, err = looper.ReconcileIPPools()
+				Expect(err).NotTo(HaveOccurred())
+				Expect(looper.ReconcileOverlappingIPAddresses()).To(Succeed())
+
+				updatedPool, err := wbClient.WhereaboutsV1alpha1().IPPools(namespace).Get(context.TODO(), pool.Name, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updatedPool.Spec.Allocations).To(HaveLen(1))
+				Expect(updatedPool.Spec.Allocations).To(HaveKeyWithValue("1", v1alpha1.IPAllocation{PodRef: unreachablePodRef}))
+				reservations, err := wbClient.WhereaboutsV1alpha1().OverlappingRangeIPReservations(namespace).List(context.TODO(), metav1.ListOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(reservations.Items).To(HaveLen(1))
+				Expect(reservations.Items[0].Name).To(Equal(firstIPInRange))
+				Expect(reservations.Items[0].Spec.PodRef).To(Equal(unreachablePodRef))
+			},
+			table.Entry("when the other pod's lookup times out", apierrors.NewServerTimeout(v1.Resource("pods"), "get", 1)),
+			table.Entry("when the other pod's lookup is throttled", apierrors.NewTooManyRequests("slow down", 1)),
+		)
 	})
 })
 
