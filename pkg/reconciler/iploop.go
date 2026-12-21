@@ -2,6 +2,7 @@ package reconciler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -173,6 +174,7 @@ func (rl ReconcileLooper) ReconcileIPPools() ([]net.IP, error) {
 	}
 
 	var totalCleanedUpIps []net.IP
+	var errs []error
 	for _, orphanedIP := range rl.orphanedIPs {
 		currentIPReservations := orphanedIP.Pool.Allocations()
 
@@ -197,17 +199,18 @@ func (rl ReconcileLooper) ReconcileIPPools() ([]net.IP, error) {
 			logging.Debugf("Going to update the reserve list to: %+v", currentIPReservations)
 
 			ctx, cancel := context.WithTimeout(context.Background(), storage.RequestTimeout)
-			if err := orphanedIP.Pool.Update(ctx, currentIPReservations); err != nil {
-				cancel()
-				return nil, logging.Errorf("failed to update the reservation list: %v", err)
+			err := orphanedIP.Pool.Update(ctx, currentIPReservations)
+			cancel()
+			if err != nil {
+				errs = append(errs, logging.Errorf("failed to update the reservation list: %v", err))
+				continue
 			}
 
-			cancel()
 			totalCleanedUpIps = append(totalCleanedUpIps, cleanedUpIpsPerPool...)
 		}
 	}
 
-	return totalCleanedUpIps, nil
+	return totalCleanedUpIps, errors.Join(errs...)
 }
 
 func (rl *ReconcileLooper) findClusterWideIPReservations() error {

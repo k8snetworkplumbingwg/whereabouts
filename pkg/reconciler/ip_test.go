@@ -380,8 +380,9 @@ var _ = Describe("Whereabouts IP reconciler", func() {
 
 // mock the pool
 type dummyPool struct {
-	orphans []types.IPReservation
-	pool    v1alpha1.IPPool
+	orphans   []types.IPReservation
+	pool      v1alpha1.IPPool
+	updateErr error
 }
 
 func (dp dummyPool) Allocations() []types.IPReservation {
@@ -389,7 +390,7 @@ func (dp dummyPool) Allocations() []types.IPReservation {
 }
 
 func (dp dummyPool) Update(context.Context, []types.IPReservation) error {
-	return nil
+	return dp.updateErr
 }
 
 var _ = Describe("IPReconciler", func() {
@@ -460,6 +461,34 @@ var _ = Describe("IPReconciler", func() {
 				reconciledIPs, err := ipReconciler.ReconcileIPPools()
 				Expect(err).NotTo(HaveOccurred())
 				Expect(reconciledIPs).To(ConsistOf([]net.IP{net.ParseIP("192.168.14.2")}))
+			})
+		})
+
+		Context("and one pool fails to update", func() {
+			BeforeEach(func() {
+				failingPodRef := "default/failing-pod"
+				failingReservations := generateIPReservation("192.168.15.1", failingPodRef)
+				failingPool := generateIPPool("192.168.15.0/24", failingPodRef)
+				failingOrphanedIPAddr := OrphanedIPReservations{
+					Pool:        dummyPool{orphans: failingReservations, pool: failingPool, updateErr: fmt.Errorf("induced update failure")},
+					Allocations: failingReservations,
+				}
+
+				podRef := "default/pod1"
+				reservations := generateIPReservation(firstIPInRange, podRef)
+				pool := generateIPPool(ipCIDR, podRef)
+				orphanedIPAddr := OrphanedIPReservations{
+					Pool:        dummyPool{orphans: reservations, pool: pool},
+					Allocations: reservations,
+				}
+
+				ipReconciler = newIPReconciler(failingOrphanedIPAddr, orphanedIPAddr)
+			})
+
+			It("still cleans up the other pools and reports the failure", func() {
+				reconciledIPs, err := ipReconciler.ReconcileIPPools()
+				Expect(err).To(HaveOccurred())
+				Expect(reconciledIPs).To(Equal([]net.IP{net.ParseIP(firstIPInRange)}))
 			})
 		})
 	})
