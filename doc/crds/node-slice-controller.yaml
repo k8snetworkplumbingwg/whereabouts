@@ -30,6 +30,11 @@ spec:
                   fieldPath: metadata.namespace
           image: ghcr.io/k8snetworkplumbingwg/whereabouts:latest
           name: whereabouts
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           resources:
             limits:
               cpu: 100m
@@ -40,10 +45,9 @@ spec:
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           volumeMounts:
-            - mountPath: /host/opt/cni/bin
-              name: cnibin
-            - mountPath: /host/etc/cni/net.d
-              name: cni-net-dir
+            - mountPath: /host/etc/cni/net.d/whereabouts.d
+              name: whereabouts-config-dir
+              readOnly: true
             - mountPath: /cron-schedule
               name: cron-scheduler-configmap
             - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
@@ -59,13 +63,9 @@ spec:
       terminationGracePeriodSeconds: 30
       volumes:
         - hostPath:
-            path: /opt/cni/bin
-            type: ""
-          name: cnibin
-        - hostPath:
-            path: /etc/cni/net.d
-            type: ""
-          name: cni-net-dir
+            path: /etc/cni/net.d/whereabouts.d
+            type: DirectoryOrCreate
+          name: whereabouts-config-dir
         - configMap:
             defaultMode: 484
             items:
