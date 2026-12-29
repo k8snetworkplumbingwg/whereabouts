@@ -124,6 +124,18 @@ retry() {
   return $status
 }
 
+dump_whereabouts_deployment_diagnostics() {
+  local selector='app in (whereabouts-controller,whereabouts-reconciler)'
+
+  echo "## Whereabouts deployment and pod status"
+  kubectl -n kube-system describe deployment whereabouts-controller whereabouts-reconciler --show-events=true --request-timeout=10s || true
+  kubectl -n kube-system describe pods -l "$selector" --show-events=true --request-timeout=10s || true
+  echo "## Whereabouts container logs"
+  kubectl -n kube-system logs -l "$selector" --all-containers --prefix --tail=100 --request-timeout=10s || true
+  echo "## Whereabouts logs from previous containers"
+  kubectl -n kube-system logs -l "$selector" --all-containers --previous --prefix --tail=100 --request-timeout=10s || true
+}
+
 # Insert imagePullPolicy under a container image line. BSD sed (macOS) rejects
 # GNU sed's same-line `a\` form, so use the POSIX append (backslash, newline).
 insert_image_pull_policy() {
@@ -168,6 +180,11 @@ done
 # deployment has an extra indent, so handle it outside the loop
 insert_image_pull_policy '          ' "$ROOT/doc/crds/node-slice-controller.yaml" | retry kubectl apply -f -
 retry kubectl wait -n kube-system --for=condition=ready -l app=whereabouts pod --timeout=$TIMEOUT_K8
-retry kubectl wait -n kube-system --for=condition=ready -l app=whereabouts-controller pod --timeout=$TIMEOUT_K8
-retry kubectl wait -n kube-system --for=condition=ready -l app=whereabouts-reconciler pod --timeout=$TIMEOUT_K8
-echo "## done"
+if kubectl wait -n kube-system --for=condition=Available --timeout=2m \
+  deployment/whereabouts-controller deployment/whereabouts-reconciler; then
+  echo "## done"
+else
+  status=$?
+  dump_whereabouts_deployment_diagnostics
+  exit "$status"
+fi
