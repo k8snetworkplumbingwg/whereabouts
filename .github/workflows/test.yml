@@ -59,7 +59,7 @@ jobs:
 
   e2e-test:
     name: e2e test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       NUMBER_OF_COMPUTE_NODES: 5
     steps:
@@ -89,7 +89,7 @@ jobs:
 
   e2e-test-node_slice:
     name: e2e test (node_slice)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       NUMBER_OF_COMPUTE_NODES: 5
     steps:
