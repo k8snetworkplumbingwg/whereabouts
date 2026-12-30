@@ -18,6 +18,10 @@ spec:
       {{- with .Values.nodeSliceController.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - command:
             - /node-slice-controller
