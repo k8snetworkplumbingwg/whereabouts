@@ -50,7 +50,7 @@ jobs:
       run: sudo PATH=${PATH}:./bin ./hack/test-go.sh
 
     - name: Send coverage
-      uses: shogo82148/actions-goveralls@daabb2902148216a0b13c82107a6e67ed97f796e # v1
+      uses: shogo82148/actions-goveralls@548a2a7896df420c38df648845a5525a33f82585 # v1
       with:
         path-to-profile: coverage.out
         flag-name: Go-${{ matrix.go }}
