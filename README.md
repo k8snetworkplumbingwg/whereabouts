@@ -223,6 +223,7 @@ Please note, you must run a whereabouts controller for this to work. Manifest ca
 You must run your whereabouts daemonset, whereabouts controller in the same namespaces as your network-attachment-definitions. 
 The field in the example `node_slice_size` determines how large of a CIDR to allocate per node and the existence of the field is what triggers
 `Fast IPAM` mode.
+Node slicing supports IPv4. The slice prefix must be at least the network prefix and at most /32, and the difference between the two prefixes must be 16 or less.
 
 
 ## Core Parameters

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 )
@@ -29,58 +30,40 @@ func CompareIPs(ipX net.IP, ipY net.IP) int {
 	return 0
 }
 
-// DivideRangeBySize takes an ipRange i.e. 11.0.0.0/8 and a sliceSize i.e. /24
-// and returns a list of IPNets that divide the input range into sizes
+const maxNodeSlicePrefixDifference = 16
+
+// DivideRangeBySize divides an IPv4 network into at most 65,536 slices.
 func DivideRangeBySize(inputNetwork string, sliceSizeString string) ([]string, error) {
-	// Remove "/" from the start of the sliceSize
-	sliceSizeString = strings.TrimPrefix(sliceSizeString, "/")
-
-	sliceSize, err := strconv.Atoi(sliceSizeString)
+	sliceSize, err := strconv.Atoi(strings.TrimPrefix(sliceSizeString, "/"))
 	if err != nil {
-		fmt.Println("Error:", err)
-		return nil, nil
+		return nil, fmt.Errorf("invalid node slice prefix %q: %w", sliceSizeString, err)
 	}
-	ip, ipNet, err := net.ParseCIDR(inputNetwork)
+	network, err := netip.ParsePrefix(inputNetwork)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing CIDR %s: %v", inputNetwork, err)
+		return nil, fmt.Errorf("error parsing CIDR %q: %w", inputNetwork, err)
 	}
-	if !ip.Equal(ipNet.IP) {
-		return nil, errors.New("netCIDR is not a valid network address")
+	if !network.Addr().Is4() {
+		return nil, errors.New("node slicing supports IPv4 networks only")
 	}
-	netMaskSize, _ := ipNet.Mask.Size()
-	if netMaskSize > int(sliceSize) {
-		return nil, errors.New("subnetMaskSize must be greater or equal than netMaskSize")
+	if network != network.Masked() {
+		return nil, errors.New("CIDR is not a network address")
 	}
-
-	totalSubnetsInNetwork := math.Pow(2, float64(sliceSize)-float64(netMaskSize))
-	totalHostsInSubnet := math.Pow(2, 32-float64(sliceSize))
-	subnetIntAddresses := make([]uint32, int(totalSubnetsInNetwork))
-	// first subnet address is same as the network address
-	subnetIntAddresses[0] = ip2int(ip.To4())
-	for i := 1; i < int(totalSubnetsInNetwork); i++ {
-		subnetIntAddresses[i] = subnetIntAddresses[i-1] + uint32(totalHostsInSubnet)
+	if sliceSize < network.Bits() || sliceSize > 32 {
+		return nil, fmt.Errorf("node slice prefix must be between /%d and /32", network.Bits())
+	}
+	difference := sliceSize - network.Bits()
+	if difference > maxNodeSlicePrefixDifference {
+		return nil, fmt.Errorf("node slicing exceeds the limit of %d slices", 1<<maxNodeSlicePrefixDifference)
 	}
 
-	subnetCIDRs := make([]string, 0)
-	for _, sia := range subnetIntAddresses {
-		subnetCIDRs = append(
-			subnetCIDRs,
-			int2ip(sia).String()+"/"+strconv.Itoa(int(sliceSize)),
-		)
+	address := network.Addr().As4()
+	base := binary.BigEndian.Uint32(address[:])
+	subnets := make([]string, 1<<difference)
+	for i := range subnets {
+		binary.BigEndian.PutUint32(address[:], base+(uint32(i)<<(32-sliceSize)))
+		subnets[i] = netip.PrefixFrom(netip.AddrFrom4(address), sliceSize).String()
 	}
-	return subnetCIDRs, nil
-}
-
-func ip2int(ip net.IP) uint32 {
-	if len(ip) == 16 {
-		panic("cannot convert IPv6 into uint32")
-	}
-	return binary.BigEndian.Uint32(ip)
-}
-func int2ip(nn uint32) net.IP {
-	ip := make(net.IP, 4)
-	binary.BigEndian.PutUint32(ip, nn)
-	return ip
+	return subnets, nil
 }
 
 // IsIPInRange returns true if a given IP is within the continuous range of start and end IP (inclusively).
