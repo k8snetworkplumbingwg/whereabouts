@@ -37,8 +37,8 @@ func DivideRangeBySize(inputNetwork string, sliceSizeString string) ([]string, e
 
 	sliceSize, err := strconv.Atoi(sliceSizeString)
 	if err != nil {
-		fmt.Println("Error:", err)
-		return nil, nil
+		return nil, fmt.Errorf("error parsing slice size %s: %w", sliceSizeString, err)
+		
 	}
 	ip, ipNet, err := net.ParseCIDR(inputNetwork)
 	if err != nil {
@@ -48,8 +48,8 @@ func DivideRangeBySize(inputNetwork string, sliceSizeString string) ([]string, e
 		return nil, errors.New("netCIDR is not a valid network address")
 	}
 	netMaskSize, _ := ipNet.Mask.Size()
-	if netMaskSize > int(sliceSize) {
-		return nil, errors.New("subnetMaskSize must be greater or equal than netMaskSize")
+	if sliceSize > 32 || netMaskSize > int(sliceSize) {
+		return nil, errors.New("subnetMaskSize must be at least netMaskSize and no larger than 32")
 	}
 
 	totalSubnetsInNetwork := math.Pow(2, float64(sliceSize)-float64(netMaskSize))
